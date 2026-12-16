@@ -1,6 +1,7 @@
 import asyncio
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -833,6 +834,328 @@ def format_ass_time(sec):
     h, m = int(sec // 3600), int((sec % 3600) // 60)
     s, cs = int(sec % 60), int((sec % 1) * 100)
     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
+
+
+SFX_DIR = Path("assets/sfx")
+
+
+def get_available_sfx():
+    """Return sorted local SFX filenames (.mp3/.wav) from assets/sfx/."""
+    try:
+        if not SFX_DIR.is_dir():
+            return []
+        return sorted(
+            path.name
+            for path in SFX_DIR.iterdir()
+            if path.is_file() and path.suffix.lower() in {".mp3", ".wav"}
+        )
+    except Exception as e:
+        print(f"Could not scan SFX folder {SFX_DIR}: {e}")
+        return []
+
+
+def build_sfx_transcript_segments(words, max_gap=1.0, max_chars=140):
+    """
+    Format faster-whisper word timestamps into '[start_sec - end_sec] text'
+    transcript segments for SFX cue selection.
+    """
+    items = []
+    for w in words or []:
+        if isinstance(w, dict):
+            text = str(w.get("word", ""))
+            start = w.get("start")
+            end = w.get("end")
+        else:
+            text = str(getattr(w, "word", ""))
+            start = getattr(w, "start", None)
+            end = getattr(w, "end", None)
+        try:
+            start = float(start)
+            end = float(end)
+        except (TypeError, ValueError):
+            continue
+        text = text.strip()
+        if not text or not math.isfinite(start) or not math.isfinite(end) or end < start:
+            continue
+        items.append({"start": max(0.0, start), "end": max(0.0, end), "text": text})
+
+    segments = []
+    current = None
+    for item in items:
+        if current is None:
+            current = dict(item)
+            continue
+        if (
+            item["start"] - current["end"] <= max_gap
+            and len(current["text"]) + len(item["text"]) + 1 <= max_chars
+        ):
+            current["end"] = max(current["end"], item["end"])
+            current["text"] = f"{current['text']} {item['text']}".strip()
+        else:
+            segments.append(current)
+            current = dict(item)
+    if current is not None:
+        segments.append(current)
+
+    return [
+        f"[{seg['start']:.2f} - {seg['end']:.2f}] {seg['text']}"
+        for seg in segments
+    ]
+
+
+def _normalize_sfx_transcript_segments(transcript_segments):
+    """Convert transcript segment objects/dicts/strings into formatted text lines."""
+    if isinstance(transcript_segments, str):
+        return transcript_segments.strip()
+
+    formatted = []
+    for seg in transcript_segments or []:
+        if isinstance(seg, str):
+            line = seg.strip()
+            if line:
+                formatted.append(line)
+            continue
+        if isinstance(seg, dict):
+            text = str(seg.get("text", "")).strip()
+            start = seg.get("start")
+            end = seg.get("end")
+        else:
+            text = str(getattr(seg, "text", "")).strip()
+            start = getattr(seg, "start", None)
+            end = getattr(seg, "end", None)
+        if not text:
+            continue
+        try:
+            start_f = float(start)
+            end_f = float(end)
+            if math.isfinite(start_f) and math.isfinite(end_f):
+                formatted.append(f"[{start_f:.2f} - {end_f:.2f}] {text}")
+                continue
+        except (TypeError, ValueError):
+            pass
+        formatted.append(text)
+    return "\n".join(formatted)
+
+
+def select_funny_sfx_cues(transcript_segments, clip_duration, sfx_files):
+    """
+    Ask gemini-2.5-flash for 1-3 funny SFX cues placed on peak funny/fail moments.
+    Enforces strict timing and filename validation:
+      - timestamp within [1.5, clip_duration - 1.5]
+      - minimum 5.0s gap between cues
+      - sfx filename must exist in sfx_files
+    Returns a sorted list of {"timestamp": float, "sfx": filename}.
+    """
+    sfx_files = [str(name) for name in (sfx_files or []) if name]
+    if not sfx_files:
+        print("No local SFX files available; skipping SFX cue selection.")
+        return []
+    try:
+        clip_duration = float(clip_duration)
+    except (TypeError, ValueError):
+        return []
+    if not math.isfinite(clip_duration) or clip_duration <= 3.0:
+        return []
+
+    min_timestamp = 1.5
+    max_timestamp = clip_duration - 1.5
+    transcript_text = _normalize_sfx_transcript_segments(transcript_segments)
+    if not transcript_text:
+        print("No timestamped transcript segments available; skipping SFX cue selection.")
+        return []
+
+    gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not gemini_key or not genai:
+        print("Gemini API key not found or google-genai unavailable; skipping SFX cue selection.")
+        return []
+
+    sfx_list_text = ", ".join(sfx_files)
+    prompt = (
+        "You are a viral gaming Shorts editor known for perfectly timed funny sound effects.\n\n"
+        f"Clip duration: {clip_duration:.2f} seconds\n"
+        f"Available local SFX filenames (use EXACT filenames only): {sfx_list_text}\n\n"
+        "Timestamped transcript segments:\n"
+        f"{transcript_text}\n\n"
+        "Pick 1 to 3 peak funny, chaotic, fail, or punchline moments in this clip and "
+        "assign one funny sound effect to each moment. Aim the timestamp at the start of "
+        "the punchline or peak reaction, never the setup.\n\n"
+        "STRICT TIMING RULES (every cue must obey ALL of these):\n"
+        f"- Return 1 to 3 cues total (never more than 3).\n"
+        f"- Every timestamp must be a float in seconds within [{min_timestamp:.2f}, "
+        f"{max_timestamp:.2f}]. NEVER place an SFX earlier than 1.5s from the start "
+        "and NEVER within 1.5s of the end of the clip.\n"
+        "- Every pair of SFX cues must be at least 5.0 seconds apart (minimum 5.0s gap).\n"
+        "- The 'sfx' value MUST be an exact filename copied from the available SFX list.\n\n"
+        "Return ONLY a valid JSON object in this exact shape:\n"
+        '{"sfx_cues": [{"timestamp": 12.34, "sfx": "example.wav"}]}\n'
+        "No markdown, no code fences, no commentary."
+    )
+
+    raw_data = None
+    try:
+        client = genai.Client(api_key=gemini_key, http_options={"api_version": "v1beta"})
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+            config=types.GenerateContentConfig(response_mime_type="application/json"),
+        )
+        raw_data = json.loads(response.text.strip())
+    except Exception as e:
+        print(f"Gemini gemini-2.5-flash SFX cue selection failed: {type(e).__name__}: {e}")
+        return []
+
+    if isinstance(raw_data, dict):
+        raw_cues = raw_data.get("sfx_cues", raw_data.get("cues", []))
+    elif isinstance(raw_data, list):
+        raw_cues = raw_data
+    else:
+        raw_cues = []
+    if not isinstance(raw_cues, list):
+        print("Gemini SFX response did not contain a list of cues.")
+        return []
+
+    sfx_set = set(sfx_files)
+    valid_cues = []
+    for item in raw_cues:
+        if not isinstance(item, dict):
+            continue
+        sfx_name = item.get("sfx")
+        raw_ts = item.get("timestamp", item.get("time"))
+        if not isinstance(sfx_name, str) or sfx_name not in sfx_set:
+            print(f"Skipping SFX cue with unknown filename: {sfx_name!r}")
+            continue
+        try:
+            timestamp = round(float(raw_ts), 3)
+        except (TypeError, ValueError):
+            print(f"Skipping SFX cue with invalid timestamp: {raw_ts!r}")
+            continue
+        if not math.isfinite(timestamp):
+            print(f"Skipping SFX cue with non-finite timestamp: {raw_ts!r}")
+            continue
+        if timestamp < min_timestamp or timestamp > max_timestamp:
+            print(
+                f"Skipping SFX cue at {timestamp:.3f}s outside "
+                f"[{min_timestamp:.2f}, {max_timestamp:.2f}]"
+            )
+            continue
+        valid_cues.append({"timestamp": timestamp, "sfx": sfx_name})
+
+    valid_cues.sort(key=lambda cue: cue["timestamp"])
+    spaced_cues = []
+    for cue in valid_cues:
+        if spaced_cues and (cue["timestamp"] - spaced_cues[-1]["timestamp"]) < 5.0 - 1e-9:
+            print(
+                f"Skipping SFX cue {cue['sfx']} at {cue['timestamp']:.3f}s: "
+                f"less than 5.0s after {spaced_cues[-1]['timestamp']:.3f}s"
+            )
+            continue
+        spaced_cues.append(cue)
+        if len(spaced_cues) >= 3:
+            break
+
+    print(
+        "Selected SFX cues: "
+        + (
+            ", ".join(f"{c['sfx']}@{c['timestamp']:.2f}s" for c in spaced_cues)
+            if spaced_cues
+            else "none"
+        )
+    )
+    return spaced_cues
+
+
+def apply_sfx_cues_to_video(video_path, sfx_cues, output_path):
+    """
+    Mix local SFX cues into a rendered Short's audio while copying the video
+    stream untouched (`-c:v copy`). Uses adelay per cue and amix with normalize=0
+    so the streamer's voice never ducks when an SFX fires.
+    Returns True when SFX were mixed, False when skipped/copied.
+    """
+    video_path = Path(video_path)
+    output_path = Path(output_path)
+    if not video_path.is_file():
+        raise FileNotFoundError(f"Video not found for SFX mixing: {video_path}")
+
+    try:
+        video_duration = get_video_duration(video_path)
+    except Exception:
+        video_duration = None
+
+    valid_cues = []
+    for cue in sfx_cues or []:
+        if isinstance(cue, dict):
+            raw_ts = cue.get("timestamp")
+            sfx_name = cue.get("sfx")
+        elif isinstance(cue, (tuple, list)) and len(cue) >= 2:
+            raw_ts, sfx_name = cue[0], cue[1]
+        else:
+            continue
+        try:
+            timestamp = float(raw_ts)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(timestamp) or timestamp < 0.0:
+            continue
+        if video_duration is not None and timestamp > video_duration:
+            print(f"Skipping SFX cue at {timestamp:.3f}s beyond video duration {video_duration:.2f}s")
+            continue
+        if not isinstance(sfx_name, str) or Path(sfx_name).name != sfx_name:
+            print(f"Skipping SFX cue with invalid filename: {sfx_name!r}")
+            continue
+        sfx_path = SFX_DIR / sfx_name
+        if not sfx_path.is_file():
+            print(f"Skipping SFX cue with missing file: {sfx_path}")
+            continue
+        valid_cues.append((timestamp, sfx_name, sfx_path))
+
+    valid_cues.sort(key=lambda item: item[0])
+    if not valid_cues:
+        print(f"No valid SFX cues for {video_path.name}; skipping SFX mixing.")
+        if output_path.resolve() != video_path.resolve():
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(video_path, output_path)
+        return False
+
+    placed_summary = ", ".join(
+        f"{name}@{timestamp:.2f}s" for timestamp, name, _ in valid_cues
+    )
+    print(f"Mixing {len(valid_cues)} SFX cue(s) into {video_path.name}: {placed_summary}")
+
+    cmd = ["ffmpeg", "-y", "-i", str(video_path)]
+    for _timestamp, _name, sfx_path in valid_cues:
+        cmd.extend(["-i", str(sfx_path)])
+
+    filter_parts = [
+        "[0:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[base];"
+    ]
+    mix_labels = ["[base]"]
+    for idx, (timestamp, _name, _sfx_path) in enumerate(valid_cues, start=1):
+        delay_ms = int(timestamp * 1000)
+        filter_parts.append(
+            f"[{idx}:a]aresample=44100,"
+            "aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"volume=0.80,adelay={delay_ms}|{delay_ms}[sfx{idx}];"
+        )
+        mix_labels.append(f"[sfx{idx}]")
+    filter_parts.append(
+        "".join(mix_labels)
+        + f"amix=inputs={len(valid_cues) + 1}:duration=first:dropout_transition=0:normalize=0[aout]"
+    )
+    filtergraph = "".join(filter_parts)
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd.extend([
+        "-filter_complex", filtergraph,
+        "-map", "0:v:0",
+        "-map", "[aout]",
+        "-c:v", "copy",
+        "-c:a", "aac", "-b:a", "192k",
+        "-movflags", "+faststart",
+        str(output_path),
+    ])
+    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, check=True)
+    print(f"SFX mix complete -> {output_path.name} ({placed_summary})")
+    return True
 
 
 def transcribe_and_verify(video_path):
@@ -1725,7 +2048,8 @@ def run_minecraft_batch(schedule, clip_count=4, upload_yt3=True, upload_yt2=Fals
             raw_path = Path(f"mc_{clip_id}_raw.mp4")
             ass_path = Path(f"mc_{clip_id}.ass")
             out_path = Path(f"mc_{clip_id}_short.mp4")
-            temp_paths.extend([raw_path, ass_path])
+            sfx_out_path = Path(f"mc_{clip_id}_sfx.mp4")
+            temp_paths.extend([raw_path, ass_path, sfx_out_path])
 
             try:
                 print(f"Downloading Minecraft Twitch clip {i + 1}/{len(clips)}: {clip_id}")
@@ -1776,8 +2100,31 @@ def run_minecraft_batch(schedule, clip_count=4, upload_yt3=True, upload_yt2=Fals
                     raw_path, ass_path, out_path,
                     [{"start": 0.0, "end": dur}], cam_box,
                 )
+
+                upload_path = out_path
+                sfx_files = get_available_sfx()
+                if sfx_files and remapped_words:
+                    try:
+                        sfx_segments = build_sfx_transcript_segments(remapped_words)
+                        sfx_cues = select_funny_sfx_cues(sfx_segments, dur, sfx_files)
+                        if sfx_cues and apply_sfx_cues_to_video(out_path, sfx_cues, sfx_out_path):
+                            upload_path = sfx_out_path
+                            try:
+                                if out_path.exists():
+                                    out_path.unlink()
+                            except Exception:
+                                pass
+                    except Exception as sfx_err:
+                        print(f"Minecraft clip {clip_id} SFX mixing failed ({sfx_err}); using clean render.")
+                        upload_path = out_path
+                        try:
+                            if sfx_out_path.exists():
+                                sfx_out_path.unlink()
+                        except Exception:
+                            pass
+
                 rendered.append({
-                    "path": out_path,
+                    "path": upload_path,
                     "title": metadata["yt_title"],
                     "description": metadata["description"],
                     "clip_id": clip_id,
@@ -1946,6 +2293,7 @@ def process_and_upload_candidate(clip, can_upload_yt, can_upload_yt2, can_upload
     raw_mp4 = Path(f"{clip_id}_raw.mp4")
     ass_path = Path(f"{clip_id}.ass")
     out_mp4 = Path(f"{clip_id}_short.mp4")
+    sfx_mp4 = Path(f"{clip_id}_sfx.mp4")
     ig_reel_path = Path(f"{clip_id}_ig_reel.mp4")
 
     attempted_upload = False
@@ -1985,6 +2333,24 @@ def process_and_upload_candidate(clip, can_upload_yt, can_upload_yt2, can_upload
         # 7. Render stacked split-screen vertical video (top 1080x680 webcam, bottom 1080x1240 gameplay)
         render_split_vertical(raw_mp4, ass_path, out_mp4, timeline_segments, cam_box)
 
+        # 7b. Mix AI-timed local funny SFX into YouTube Shorts audio (video stream copied)
+        yt_upload_path = out_mp4
+        sfx_files = get_available_sfx()
+        if sfx_files and remapped_words:
+            try:
+                sfx_segments = build_sfx_transcript_segments(remapped_words)
+                sfx_cues = select_funny_sfx_cues(sfx_segments, total_dur, sfx_files)
+                if sfx_cues and apply_sfx_cues_to_video(out_mp4, sfx_cues, sfx_mp4):
+                    yt_upload_path = sfx_mp4
+            except Exception as sfx_err:
+                print(f"Clip {clip_id} SFX mixing failed ({sfx_err}); using clean render.")
+                yt_upload_path = out_mp4
+                try:
+                    if sfx_mp4.exists():
+                        sfx_mp4.unlink()
+                except Exception:
+                    pass
+
         # Clip has passed checks, rendered successfully, and is ready for upload attempt
         attempted_upload = True
         any_upload_succeeded = False
@@ -1993,7 +2359,7 @@ def process_and_upload_candidate(clip, can_upload_yt, can_upload_yt2, can_upload
         if can_upload_yt:
             try:
                 print("Uploading to YouTube Shorts (Primary channel)...")
-                upload_youtube(out_mp4, yt_title, channel_label="Primary")
+                upload_youtube(yt_upload_path, yt_title, channel_label="Primary")
                 increment_daily_count("yt")
                 any_upload_succeeded = True
             except Exception as e:
@@ -2006,7 +2372,7 @@ def process_and_upload_candidate(clip, can_upload_yt, can_upload_yt2, can_upload
             try:
                 print("Uploading to YouTube Shorts (Channel #2)...")
                 upload_youtube(
-                    out_mp4,
+                    yt_upload_path,
                     yt_title,
                     refresh_token=os.getenv("YT_REFRESH_TOKEN_2"),
                     channel_label="Channel #2",
@@ -2058,7 +2424,7 @@ def process_and_upload_candidate(clip, can_upload_yt, can_upload_yt2, can_upload
         return False, attempted_upload
 
     finally:
-        for p in (raw_mp4, ass_path, out_mp4, ig_reel_path):
+        for p in (raw_mp4, ass_path, out_mp4, sfx_mp4, ig_reel_path):
             if p.exists():
                 p.unlink()
 
