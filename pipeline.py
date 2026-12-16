@@ -42,7 +42,7 @@ PROCESSED = set(PROCESSED_FILE.read_text().splitlines()) if PROCESSED_FILE.exist
 
 MAX_YT_PER_DAY = 1  # 1 YouTube Short per UTC day
 MAX_YT2_PER_DAY = 3  # 3 YouTube Shorts for Channel #2 per UTC day (Morning, Noon, Night IST runs)
-MAX_YT3_PER_DAY = 2  # Channel #3 Minecraft Shorts per day (09:00 and 21:00 IST slots)
+MAX_YT3_PER_DAY = 2  # Channel #3 Minecraft Shorts per UTC day (19:00 IST / 13:30 UTC evening peak slot)
 MAX_IG_PER_DAY = 3  # Up to 3 Instagram Reels per UTC day (Morning, Noon, Night)
 MAX_UPLOAD_ATTEMPTS_PER_RUN = 3  # Max candidate clips to render/attempt per single CI run
 FALLBACK_HOURS = [24, 48, 72, 168, 720]  # Progressive fallback windows
@@ -62,6 +62,33 @@ MINECRAFT_BLOCKED_KEYWORDS = {
     "booba", "oppai", "asmr", "bikini", "cleavage", "18+", "nsfw",
     "ecchi", "hentai", "gyatt", "thicc",
 }
+
+# Channel #3 evening IST peak publish time: 19:00 IST == 13:30 UTC
+YT3_PUBLISH_IST_HOUR = 19
+YT3_PUBLISH_IST_MINUTE = 0
+YT3_END_CTA_TEXT = "SUBSCRIBE FOR MORE CLIPS"
+YT3_END_CTA_SECONDS = 3.0
+
+# yt3 clip ranking: boost high-action PvP/clutch moments and penalize slow,
+# chatty, or profane clips for the family/TV co-viewing audience.
+MINECRAFT_HIGH_ACTION_KEYWORDS = [
+    "pvp", "1v1", "1v2", "1v3", "1v4", "duel", "duels", "fight", "fights",
+    "bedwars", "bed wars", "skywars", "sky wars", "clutch", "clutches",
+    "clutching", "trap", "traps", "trapped", "mlg", "save", "saves",
+    "combo", "comboed", "ranked", "uhc", "parkour", "speedrun", "insane",
+    "epic", "fail", "fails", "fumbled", "hilarious", "chaos", "last hit",
+    "1 hp", "half heart",
+]
+MINECRAFT_LOW_ACTION_KEYWORDS = [
+    "building", "build", "builds", "slow build", "chill", "chilling",
+    "afk", "chatting", "chat", "yapping", "talking", "vlog", "tour",
+    "tutorial", "reaction", "q&a", "qna", "storytime", "just chatting",
+]
+MINECRAFT_PROFANITY_KEYWORDS = [
+    "fuck", "fucking", "fck", "shit", "bitch", "asshole", "damn", "cunt",
+    "nigger", "nigga", "retard", "stfu", "wtf", "piss", "dick", "whore",
+    "motherfucker", "bullshit",
+]
 
 PRIORITY_STREAMERS = [
     "kaicenat", "ishowspeed", "xqc", "caseoh_", "jynxzi",
@@ -503,12 +530,13 @@ def yt3_queue_is_resting(schedule):
 
 
 def next_ist_slots(count, morning_only=False):
-    """Return the next `count` 09:00/21:00 IST slots strictly in the future."""
+    """Return the next `count` Channel #3 evening peak slots strictly in the future.
+    19:00 IST equals 13:30 UTC (US daytime + 6-11 PM IST peak viewer window)."""
     now = ist_now()
     slots = []
     day = now.date()
     while len(slots) < count:
-        times = [(9, 0)] if morning_only else [(9, 0), (21, 0)]
+        times = [(9, 0)] if morning_only else [(YT3_PUBLISH_IST_HOUR, YT3_PUBLISH_IST_MINUTE)]
         for hh, mm in times:
             slot = datetime(day.year, day.month, day.day, hh, mm, tzinfo=IST)
             if slot > now + timedelta(minutes=2):
@@ -552,6 +580,24 @@ def _clean_yt_title(raw):
     return yt_title
 
 
+def _minecraft_series_prefix(raw_title):
+    """Pick a clean, high-curiosity series prefix from the clip's action keywords."""
+    t_lower = str(raw_title or "").lower()
+    if "bedwars" in t_lower or "bed wars" in t_lower:
+        return "Bedwars Clutch"
+    if "skywars" in t_lower or "sky wars" in t_lower:
+        return "Skywars Clutch"
+    if any(k in t_lower for k in ("pvp", "1v1", "1v2", "1v3", "duel", "fight")):
+        return "Minecraft PvP Clutch"
+    if any(k in t_lower for k in ("mlg", "1 hp", "half heart", "save")):
+        return "Minecraft MLG Save"
+    if any(k in t_lower for k in ("trap", "trapped", "tnt")):
+        return "Minecraft Trap"
+    if any(k in t_lower for k in ("fail", "fumble", "died", "death")):
+        return "Minecraft Fail"
+    return "Minecraft Clutch"
+
+
 def fallback_minecraft_metadata(creator, raw_title):
     clean_title = re.sub(r"https?://\S+", "", raw_title or "")
     clean_title = re.sub(r"#\S+", "", clean_title)
@@ -562,10 +608,13 @@ def fallback_minecraft_metadata(creator, raw_title):
     wrapped_lines = textwrap.wrap(full_text.upper(), width=24)[:2]
     hook = "\\N".join(wrapped_lines) if wrapped_lines else full_text.upper()[:24]
 
-    yt_title = f"{full_text[:75]} #Shorts"
+    series_title = full_text
+    if not re.match(r"^(minecraft|bedwars|skywars)\b", full_text, re.I):
+        series_title = f"{_minecraft_series_prefix(raw_title)}: {full_text}"
+    yt_title = _clean_yt_title(series_title)
     description = (
         f"{full_text}\n\n"
-        f"Minecraft gameplay from {creator}!\n\n"
+        f"Minecraft gameplay from {creator}! Subscribe for more clips.\n\n"
         "#Minecraft #MinecraftShorts #MinecraftClips #Gaming #GamingShorts "
         "#Shorts #ViralGaming #Gamer #SurvivalMinecraft #MinecraftBuilds"
     )
@@ -578,20 +627,29 @@ def generate_minecraft_metadata(creator, raw_title, transcript):
         return fallback_minecraft_metadata(creator, raw_title)
 
     prompt = (
-        "You are an expert viral Minecraft Shorts creator.\n\n"
+        "You are an expert viral Minecraft Shorts creator growing subscribers with "
+        "high-curiosity action series.\n\n"
         "Keep hooks and titles 100% YouTube family-friendly and advertiser-safe. "
-        "Never generate suggestive, sexualized, or adult double-entendre phrasing.\n\n"
+        "Never generate suggestive, sexualized, or adult double-entendre phrasing.\n"
+        "This channel is watched heavily on TV (10.2% of views, 1.48 co-viewers per "
+        "session), so avoid profanity and keep everything clean for family co-viewing.\n\n"
         f"Creator: {creator}\n"
         f"Original Video Title: {raw_title}\n"
         f"Spoken Transcript: {transcript}\n\n"
         "Return a strictly valid JSON object with EXACTLY these three fields:\n"
         "1. 'hook_title': a bold 2-line on-screen hook, max 48 characters total, "
         "two lines separated by a standard newline '\\n' or a pipe '|', uppercase "
-        "ASCII letters/numbers/basic punctuation only, no emojis or underscores.\n"
-        "2. 'yt_title': a catchy high-CTR YouTube Shorts title under 75 characters "
-        "ending with '#Shorts'.\n"
-        "3. 'description': a short 2-line description with a call-to-action followed "
-        "by 10-15 Minecraft/gaming hashtags.\n\n"
+        "ASCII letters/numbers/basic punctuation only, no emojis or underscores. "
+        "Highlight the specific action, clutch, or fail stakes rather than generic filler.\n"
+        "2. 'yt_title': a high-curiosity SERIES-STYLE YouTube Shorts title under 75 "
+        "characters ending with '#Shorts'. Start with a recognizable recurring series "
+        "prefix that matches the clip's real action, such as 'Minecraft PvP Clutch:', "
+        "'1 HP Minecraft Save:', 'Bedwars Clutch:', 'Skywars Trap:', 'Minecraft MLG Save:', "
+        "or 'Minecraft Fail:'. Follow it with the specific outcome from the clip. "
+        "Never use generic filler like 'EPIC MOMENT', 'INSANE CLIP', "
+        "'YOU WON'T BELIEVE', or 'MINECRAFT MOMENT'.\n"
+        "3. 'description': a short 2-line description with a 'Subscribe for more clips' "
+        "call-to-action followed by 10-15 Minecraft/gaming hashtags.\n\n"
         "Return ONLY the raw JSON object, without markdown formatting or code blocks."
     )
 
@@ -611,6 +669,7 @@ def generate_minecraft_metadata(creator, raw_title, transcript):
             if not description:
                 description = (
                     f"{yt_title}\n\n"
+                    "Subscribe for more clips!\n\n"
                     "#Minecraft #MinecraftShorts #MinecraftClips #Gaming #Shorts"
                 )
 
@@ -687,15 +746,169 @@ def fetch_clips_for_window(token, game_id, hours):
     return clips
 
 
+def _minecraft_clip_heuristic_score(clip):
+    """
+    Deterministic 0-100 action score from clip metadata. Boosts PvP, Bedwars/
+    Skywars, clutches, traps, MLG saves, and fails; penalizes slow building,
+    AFK/chatting, and heavy profanity for the TV/co-viewing family audience.
+    """
+    title_lower = str(clip.get("title", "") or "").lower()
+    action_hits = sum(1 for kw in MINECRAFT_HIGH_ACTION_KEYWORDS if kw in title_lower)
+    low_hits = sum(1 for kw in MINECRAFT_LOW_ACTION_KEYWORDS if kw in title_lower)
+    profanity_hits = sum(
+        1 for kw in MINECRAFT_PROFANITY_KEYWORDS
+        if re.search(rf"\b{re.escape(kw)}\b", title_lower)
+    )
+    score = (
+        50.0
+        + min(45.0, action_hits * 18.0)
+        - min(45.0, low_hits * 18.0)
+        - min(70.0, profanity_hits * 35.0)
+    )
+    try:
+        views = float(clip.get("view_count") or 0)
+    except (TypeError, ValueError):
+        views = 0.0
+    if views > 0:
+        score += min(8.0, math.log10(views + 1.0) * 1.6)
+    return max(0.0, min(100.0, score))
+
+
+def score_minecraft_clips_with_gemini(clips):
+    """
+    Ask gemini-2.5-flash to score candidate Minecraft clips 0-100 for yt3
+    Shorts. Boosts PvP fights, Bedwars/Skywars, clutches, traps, intense MLG
+    saves, and hilarious fails; penalizes slow building, AFK chatting, and
+    heavy profanity to protect the TV / co-viewing family audience.
+    Returns {clip_id: score}; empty dict if Gemini is unavailable/fails.
+    """
+    clips = list(clips or [])
+    gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not clips or not gemini_key or not genai:
+        return {}
+
+    lines = []
+    for clip in clips:
+        cid = str(clip.get("id") or "")
+        creator = (
+            clip.get("creator")
+            or clip.get("broadcaster_name")
+            or clip.get("creator_name")
+            or "unknown"
+        )
+        title = re.sub(r"\s+", " ", str(clip.get("title") or "")).strip()
+        lines.append(
+            f"- id={cid} | creator={creator} | duration={clip.get('duration') or 0}s "
+            f"| views={clip.get('view_count') or 0} | title={title}"
+        )
+
+    prompt = (
+        "You are a YouTube Shorts audience-growth editor programming a family-friendly "
+        "Minecraft channel (Channel #3).\n"
+        "YouTube Studio Audience analytics show 10.2% of views come from TV and each TV "
+        "session averages 1.48 co-viewers, so prioritize broad family-safe mass appeal "
+        "and strongly avoid heavy profanity or edgy language.\n\n"
+        "Score each Twitch Minecraft clip from 0 to 100 for Shorts viral potential using "
+        "its title/metadata.\n"
+        "BOOST (high scores, 75-100): PvP fights/duels, Bedwars or Skywars, clutches, "
+        "traps, intense MLG saves/escapes, last-second 1 HP saves, and hilarious fails "
+        "or chaotic reactions.\n"
+        "PENALIZE (low scores, 0-35): slow building, tutorials/tours, AFK chatting, "
+        "calm yapping/talking, and heavy profanity or adult/edgy language.\n"
+        "Reward immediate action, high stakes, and curiosity in the first seconds.\n\n"
+        "Candidates:\n"
+        + "\n".join(lines)
+        + "\n\nReturn ONLY valid JSON in this exact shape:\n"
+        '{"scores": [{"id": "EXACT_CLIP_ID", "score": 0}]}\n'
+        "Include one entry per candidate id. No markdown, no code fences, no commentary."
+    )
+
+    try:
+        client = genai.Client(api_key=gemini_key, http_options={"api_version": "v1beta"})
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+            config=types.GenerateContentConfig(response_mime_type="application/json"),
+        )
+        data = json.loads(response.text.strip())
+    except Exception as e:
+        print(f"Gemini gemini-2.5-flash Minecraft clip scoring failed: {type(e).__name__}: {e}")
+        return {}
+
+    if isinstance(data, dict):
+        raw_scores = data.get("scores", data.get("clips", []))
+    elif isinstance(data, list):
+        raw_scores = data
+    else:
+        raw_scores = []
+    if not isinstance(raw_scores, list):
+        print("Gemini Minecraft scoring response did not contain a scores list.")
+        return {}
+
+    known_ids = {str(clip.get("id")) for clip in clips}
+    scores = {}
+    for item in raw_scores:
+        if not isinstance(item, dict):
+            continue
+        cid = str(item.get("id", ""))
+        if cid not in known_ids:
+            continue
+        try:
+            value = float(item.get("score"))
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(value):
+            continue
+        scores[cid] = max(0.0, min(100.0, value))
+    return scores
+
+
+def rank_minecraft_clips_for_yt3(clips, heuristic_override=None):
+    """Rank candidate clips by blended gemini-2.5-flash + heuristic action score."""
+    clips = list(clips or [])
+    if not clips:
+        return []
+    if heuristic_override is not None:
+        heuristic_scores = heuristic_override
+    else:
+        heuristic_scores = {
+            str(clip.get("id")): _minecraft_clip_heuristic_score(clip)
+            for clip in clips
+        }
+    gemini_scores = score_minecraft_clips_with_gemini(clips)
+
+    ranked = []
+    for idx, clip in enumerate(clips):
+        cid = str(clip.get("id"))
+        heuristic = heuristic_scores.get(cid, _minecraft_clip_heuristic_score(clip))
+        if cid in gemini_scores:
+            final_score = 0.65 * gemini_scores[cid] + 0.35 * heuristic
+        else:
+            final_score = heuristic
+        ranked.append((final_score, idx, clip))
+
+    # Stable tie-break preserves creator priority collection order.
+    ranked.sort(key=lambda item: (-item[0], item[1]))
+    for score, _idx, clip in ranked:
+        print(
+            f"Minecraft clip score {score:.1f}: {clip.get('id')} "
+            f"({clip.get('view_count') or 0} views) - '{clip.get('title', '')}'"
+        )
+    return [clip for _score, _idx, clip in ranked]
+
+
 def fetch_minecraft_twitch_clips(twitch_token, processed_ids, needed_count=4):
     """
-    Select unused Minecraft Twitch clips. Creator priority is strict:
-    whereswrld -> wemmbumc -> drdonutt -> acookiegod -> additional
-    family-friendly creators, each tried over the last 7 days and then 30 days.
-    If still short, top up from the Minecraft category
-    (English only, last 7 days) by highest view_count. Blocked creators and
-    suggestive keywords are filtered out, and up to needed_count * 3 candidates
-    are returned so NudeNet rejections still leave enough clean clips.
+    Select unused Minecraft Twitch clips optimized for yt3 high-action Shorts.
+    Creators are the trusted family-friendly pool in priority order:
+    whereswrld -> wemmbumc -> drdonutt -> acookiegod -> additional creators.
+    Accepted 7-day clips from all priority creators are pooled, then ranked by
+    a blended gemini-2.5-flash + heuristic action score that boosts PvP,
+    Bedwars/Skywars, clutches, traps, MLG saves, and hilarious fails while
+    penalizing slow building, AFK chatting, and heavy profanity. Older 30-day
+    creator clips and English Minecraft category clips are only used to top up
+    if needed. Up to needed_count * 3 candidates are returned so NudeNet
+    rejections still leave enough clean clips.
     """
     headers = {
         "Client-ID": os.environ["TWITCH_CLIENT_ID"],
@@ -732,6 +945,7 @@ def fetch_minecraft_twitch_clips(twitch_token, processed_ids, needed_count=4):
     selected = []
     seen = set()
     candidate_target = max(needed_count, needed_count * 3)
+    raw_pool_cap = max(candidate_target * 20, 240)
 
     def add_clips(clips, creator_name="", require_minecraft=False):
         for clip in sorted(clips, key=lambda c: c.get("view_count") or 0, reverse=True):
@@ -754,7 +968,7 @@ def fetch_minecraft_twitch_clips(twitch_token, processed_ids, needed_count=4):
                 clip["creator"] = creator_name
             seen.add(clip_id)
             selected.append(clip)
-            if len(selected) >= candidate_target:
+            if len(selected) >= raw_pool_cap:
                 return
 
     def fetch_broadcaster(broadcaster_id, days):
@@ -774,11 +988,9 @@ def fetch_minecraft_twitch_clips(twitch_token, processed_ids, needed_count=4):
         resp.raise_for_status()
         return resp.json().get("data", [])
 
-    for login, broadcaster_id in creator_ids:
-        if len(selected) >= candidate_target:
-            break
-        for days in (7, 30):
-            if len(selected) >= candidate_target:
+    def collect_creator_window(days):
+        for login, broadcaster_id in creator_ids:
+            if len(selected) >= raw_pool_cap:
                 break
             try:
                 clips = fetch_broadcaster(broadcaster_id, days)
@@ -788,8 +1000,13 @@ def fetch_minecraft_twitch_clips(twitch_token, processed_ids, needed_count=4):
             before = len(selected)
             add_clips(clips, creator_name=login, require_minecraft=True)
             print(f"Minecraft creator {login} ({days}d): +{len(selected) - before} clip(s)")
-            if len(selected) >= candidate_target:
-                break
+
+    # Collect all eligible recent clips from the priority creator pool first so
+    # scoring (not raw view_count) decides which action clips get rendered.
+    collect_creator_window(7)
+    if len(selected) < candidate_target:
+        print("Minecraft 7-day priority pool short; checking last 30 days.")
+        collect_creator_window(30)
 
     if len(selected) < candidate_target:
         started_at = (
@@ -818,6 +1035,26 @@ def fetch_minecraft_twitch_clips(twitch_token, processed_ids, needed_count=4):
         before = len(selected)
         add_clips(english_clips)
         print(f"Minecraft category fallback (7d, English): +{len(selected) - before} clip(s)")
+
+    if selected:
+        # Pre-rank with the fast heuristic to keep the Gemini scoring payload
+        # bounded, then blend gemini-2.5-flash + heuristic scores for final order.
+        heuristic_scores = {
+            str(clip.get("id")): _minecraft_clip_heuristic_score(clip)
+            for clip in selected
+        }
+        pre_ranked = sorted(
+            enumerate(selected),
+            key=lambda pair: (
+                -heuristic_scores.get(str(pair[1].get("id")), 50.0),
+                pair[0],
+            ),
+        )
+        scoring_pool_size = max(candidate_target * 5, 48)
+        scoring_pool = [clip for _idx, clip in pre_ranked[:scoring_pool_size]]
+        selected = rank_minecraft_clips_for_yt3(
+            scoring_pool, heuristic_override=heuristic_scores
+        )[:candidate_target]
 
     for clip in selected:
         creator = (
@@ -1709,6 +1946,97 @@ def render_split_vertical(raw_mp4, ass_path, out_mp4, timeline_segments, cam_box
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
+def _find_ffmpeg_font():
+    """Return an available bold TrueType font path for FFmpeg drawtext, if any."""
+    candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+        "C:/Windows/Fonts/arialbd.ttf",
+        "C:/Windows/Fonts/segoeuib.ttf",
+    ]
+    for path in candidates:
+        try:
+            if Path(path).is_file():
+                return path
+        except Exception:
+            continue
+    return None
+
+
+def apply_end_cta_overlay(video_path, output_path, duration, text=None, cta_seconds=None):
+    """
+    Overlay a clean, subtle 'SUBSCRIBE FOR MORE CLIPS' badge over the final
+    3.0 seconds of a yt3 Short using FFmpeg drawtext. Video is re-encoded,
+    audio is copied. Falls back to copying the source untouched if drawtext
+    fails so the upload is never blocked.
+    """
+    video_path = Path(video_path)
+    output_path = Path(output_path)
+    if not video_path.is_file():
+        raise FileNotFoundError(f"Video not found for CTA overlay: {video_path}")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    cta_text = (text or YT3_END_CTA_TEXT).strip() or YT3_END_CTA_TEXT
+    try:
+        cta_seconds = float(YT3_END_CTA_SECONDS if cta_seconds is None else cta_seconds)
+    except (TypeError, ValueError):
+        cta_seconds = YT3_END_CTA_SECONDS
+    try:
+        duration = float(duration)
+    except (TypeError, ValueError):
+        try:
+            duration = float(get_video_duration(video_path))
+        except Exception:
+            duration = None
+    if duration is not None and (not math.isfinite(duration) or duration <= 0):
+        duration = None
+
+    start_time = max(0.0, (duration - cta_seconds) if duration is not None else 0.0)
+    escaped_text = (
+        cta_text.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+    )
+    font_path = _find_ffmpeg_font()
+    vf_parts = ["drawtext="]
+    if font_path:
+        escaped_font = font_path.replace("\\", "/").replace(":", "\\:")
+        vf_parts.append(f"fontfile='{escaped_font}':")
+    vf_parts.extend([
+        f"text='{escaped_text}':",
+        "fontcolor=white:fontsize=36:",
+        "box=1:boxcolor=black@0.58:boxborderw=18:",
+        "x=(w-text_w)/2:y=h-360:",
+        f"enable='gte(t,{start_time:.3f})'",
+    ])
+    cmd = [
+        "ffmpeg", "-y",
+        "-i", str(video_path),
+        "-vf", "".join(vf_parts),
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+        "-c:a", "copy",
+        "-movflags", "+faststart",
+        str(output_path),
+    ]
+    try:
+        subprocess.run(
+            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, check=True
+        )
+        print(
+            f"Added yt3 end CTA '{cta_text}' for final {cta_seconds:.1f}s "
+            f"-> {output_path.name}"
+        )
+        return output_path
+    except Exception as e:
+        print(f"yt3 end CTA overlay failed for {video_path.name} ({e}); using clean video.")
+        try:
+            if output_path.exists():
+                output_path.unlink()
+        except Exception:
+            pass
+        shutil.copyfile(video_path, output_path)
+        return output_path
+
+
 def _load_bold_font(size):
     """Load a bold TrueType font for Pillow overlays, with safe fallbacks."""
     if ImageFont is None:
@@ -2196,9 +2524,10 @@ def run_minecraft_batch(schedule, clip_count=4, upload_yt3=True, upload_yt2=Fals
     Select, render, and distribute a Minecraft batch from Twitch clips.
     NudeNet screens each clip before rendering; rejected clips are logged and
     skipped so backup candidates can fill the batch. Channel #3 receives Clip 1
-    public + Clips 2-4 scheduled (private/publishAt). When upload_yt2 is set,
-    reuse rendered clips for upcoming Channel #2 Morning IST slots (no
-    re-rendering).
+    public + Clips 2-4 scheduled (private/publishAt) at the 19:00 IST / 13:30 UTC
+    evening peak slot, each with a final-3s 'SUBSCRIBE FOR MORE CLIPS' CTA badge.
+    When upload_yt2 is set, reuse rendered clips for upcoming Channel #2 Morning
+    IST slots (no re-rendering).
     """
     try:
         twitch_token = get_twitch_token()
@@ -2303,6 +2632,7 @@ def run_minecraft_batch(schedule, clip_count=4, upload_yt3=True, upload_yt2=Fals
                     "title": metadata["yt_title"],
                     "description": metadata["description"],
                     "clip_id": clip_id,
+                    "duration": dur,
                 })
                 mark_processed(clip_id)
                 print(f"Rendered Minecraft clip {i + 1}: {out_path}")
@@ -2317,10 +2647,26 @@ def run_minecraft_batch(schedule, clip_count=4, upload_yt3=True, upload_yt2=Fals
         yt3_token = os.getenv("YT_REFRESH_TOKEN_3", "").strip()
 
         if upload_yt3 and yt3_token:
-            # Clip 1: publish immediately.
+            def _yt3_cta_upload_path(item):
+                """Add the final-3s subscribe CTA badge for Channel #3 uploads."""
+                cta_path = Path(f"mc_{item['clip_id']}_cta.mp4")
+                temp_paths.append(cta_path)
+                try:
+                    return apply_end_cta_overlay(
+                        item["path"], cta_path, item.get("duration")
+                    )
+                except Exception as cta_err:
+                    print(
+                        f"yt3 CTA overlay failed for {item['clip_id']} ({cta_err}); "
+                        "using clean video."
+                    )
+                    return Path(item["path"])
+
+            # Clip 1: publish immediately with end-card subscribe CTA.
+            yt3_clip0_path = _yt3_cta_upload_path(rendered[0])
             try:
                 video_id = upload_youtube(
-                    rendered[0]["path"],
+                    yt3_clip0_path,
                     rendered[0]["title"],
                     refresh_token=yt3_token,
                     channel_label="Channel #3",
@@ -2332,16 +2678,17 @@ def run_minecraft_batch(schedule, clip_count=4, upload_yt3=True, upload_yt2=Fals
             except Exception as e:
                 print(f"Channel #3 immediate upload failed: {e}")
 
-            # Clips 2-4: schedule at the next 09:00/21:00 IST slots.
+            # Clips 2-4: schedule at the next 19:00 IST (13:30 UTC) evening peak slots.
             scheduled_clips = rendered[1:4]
             if scheduled_clips:
                 slots = next_ist_slots(len(scheduled_clips))
                 last_scheduled = None
                 for clip, slot in zip(scheduled_clips, slots):
                     publish_at = to_utc_iso(slot)
+                    cta_clip_path = _yt3_cta_upload_path(clip)
                     try:
                         video_id = upload_youtube(
-                            clip["path"],
+                            cta_clip_path,
                             clip["title"],
                             refresh_token=yt3_token,
                             channel_label="Channel #3",
@@ -2351,7 +2698,10 @@ def run_minecraft_batch(schedule, clip_count=4, upload_yt3=True, upload_yt2=Fals
                         )
                         uploaded_any = True
                         last_scheduled = publish_at
-                        print(f"Channel #3 scheduled upload: {video_id} at {publish_at}")
+                        print(
+                            f"Channel #3 scheduled upload: {video_id} at {publish_at} "
+                            "(19:00 IST evening peak)"
+                        )
                     except Exception as e:
                         print(f"Channel #3 scheduled upload failed for {publish_at}: {e}")
                 if last_scheduled:
