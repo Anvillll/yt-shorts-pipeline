@@ -4209,18 +4209,23 @@ def main():
             print("YT_REFRESH_TOKEN_2 is not set. Nothing to do.")
             return
     else:
-        run_yt3 = has_yt3 and not yt3_resting
+        # Channel #3 (yt3 Minecraft) is evening-only in normal "all" runs:
+        # 09:00 IST and 14:00 IST cron runs skip yt3 so they only handle
+        # GTA 6 (yt / yt2) and Instagram. yt3_only still runs any time.
+        run_yt3 = has_yt3 and not yt3_resting and is_night
         if is_morning:
             if yt2_morning_covered:
                 print("Channel #2 Morning Minecraft slot is already scheduled. Skipping Minecraft for Channel #2.")
             else:
-                # Channel #3 may be resting on its queue, but Channel #2 still needs
-                # its Morning Minecraft clip, so allow a Channel #2-only render.
+                # Channel #3 is evening-only; Channel #2 still needs its
+                # Morning Minecraft clip, so allow a Channel #2-only render.
                 run_yt2_mc = has_yt2 and yt2_count < MAX_YT2_PER_DAY
         elif is_night:
             # Night batch reuses rendered clips for upcoming Channel #2 Morning slots.
             run_yt2_mc = has_yt2 and run_yt3
-        if yt3_resting:
+        if not is_night and has_yt3:
+            print("Channel #3 (yt3) is evening-only in UPLOAD_TARGET=all; skipping until 18:00 IST.")
+        elif yt3_resting:
             print(f"Channel #3 queue is still scheduled through {schedule.get('yt3_last_scheduled_utc')}. Channel #3 rests this run.")
         elif not has_yt3:
             print("YT_REFRESH_TOKEN_3 is not set. Channel #3 Minecraft scheduling disabled.")
