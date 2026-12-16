@@ -3,6 +3,7 @@ import io
 import json
 import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -40,7 +41,7 @@ PROCESSED_FILE = Path("processed.txt")
 PROCESSED = set(PROCESSED_FILE.read_text().splitlines()) if PROCESSED_FILE.exists() else set()
 
 MAX_YT_PER_DAY = 1  # 1 YouTube Short per UTC day
-MAX_YT2_PER_DAY = 2  # 2 YouTube Shorts for Channel #2 per UTC day (Morning and Night IST runs)
+MAX_YT2_PER_DAY = 3  # 3 YouTube Shorts for Channel #2 per UTC day (Morning, Noon, Night IST runs)
 MAX_YT3_PER_DAY = 2  # Channel #3 Minecraft Shorts per day (09:00 and 21:00 IST slots)
 MAX_IG_PER_DAY = 3  # Up to 3 Instagram Reels per UTC day (Morning, Noon, Night)
 MAX_UPLOAD_ATTEMPTS_PER_RUN = 3  # Max candidate clips to render/attempt per single CI run
@@ -441,11 +442,14 @@ def increment_daily_count(platform):
 
 def is_yt2_time_window():
     """
-    Channel #2 uploads only run on the Morning (< 12:00 IST) and Night (>= 18:00 IST)
-    runs. The Noon (12:00-17:59 IST) run is skipped.
+    Channel #2 is eligible across all three daily IST windows so up to
+    MAX_YT2_PER_DAY (3) Shorts can be published per UTC day:
+      - Morning (< 12:00 IST): Minecraft batch
+      - Noon/Afternoon (12:00-17:59 IST): GTA 6 pipeline
+      - Night (>= 18:00 IST): GTA 6 pipeline
     """
     now_ist = datetime.now(timezone(timedelta(hours=5, minutes=30)))
-    return now_ist.hour < 12 or now_ist.hour >= 18
+    return now_ist.hour < 12 or now_ist.hour >= 12
 
 
 def ist_now():
@@ -937,13 +941,66 @@ def _normalize_sfx_transcript_segments(transcript_segments):
     return "\n".join(formatted)
 
 
+def _extract_sfx_transcript_midpoints(transcript_segments):
+    """
+    Extract (midpoint_seconds, text_length) pairs from transcript segments so
+    deterministic SFX backfill can prefer real spoken moments inside a bucket.
+    Supports dict segments, object segments, and '[start - end] text' strings.
+    """
+    midpoints = []
+    for seg in transcript_segments or []:
+        start = end = None
+        text = ""
+        if isinstance(seg, str):
+            match = re.match(
+                r"^\s*\[\s*([0-9]+(?:\.[0-9]+)?)\s*-\s*([0-9]+(?:\.[0-9]+)?)\s*\]\s*(.*)$",
+                seg,
+            )
+            if not match:
+                continue
+            start = float(match.group(1))
+            end = float(match.group(2))
+            text = match.group(3)
+        elif isinstance(seg, dict):
+            start = seg.get("start")
+            end = seg.get("end")
+            text = str(seg.get("text", ""))
+            if start is None and seg.get("timestamp") is not None:
+                start = seg.get("timestamp")
+                end = seg.get("timestamp")
+        else:
+            start = getattr(seg, "start", None)
+            end = getattr(seg, "end", None)
+            text = str(getattr(seg, "text", ""))
+        try:
+            start_f = float(start)
+            end_f = float(end)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(start_f) and math.isfinite(end_f)):
+            continue
+        if end_f < start_f:
+            start_f, end_f = end_f, start_f
+        midpoint = (start_f + end_f) / 2.0
+        if math.isfinite(midpoint):
+            midpoints.append((midpoint, len(text.strip())))
+    midpoints.sort(key=lambda item: item[0])
+    return midpoints
+
+
 def select_funny_sfx_cues(transcript_segments, clip_duration, sfx_files):
     """
-    Ask gemini-2.5-flash for 1-3 funny SFX cues placed on peak funny/fail moments.
-    Enforces strict timing and filename validation:
+    Ask gemini-2.5-flash for funny SFX cues with guaranteed density:
+      - at least min_cues = max(1, int(clip_duration // 10)) cues
+        (e.g. 30s -> 3, 32s -> 3, 40s -> 4)
+      - at most max_cues = max(min_cues + 1, int(round(clip_duration / 7.0)))
+      - at least one cue inside every 10-second window (0-10s, 10-20s, ...)
       - timestamp within [1.5, clip_duration - 1.5]
-      - minimum 5.0s gap between cues
+      - minimum 3.5s gap between consecutive cues
       - sfx filename must exist in sfx_files
+    If Gemini fails, returns too few cues, or leaves a 10-second bucket empty,
+    a deterministic Python backfill adds cues (transcript segment midpoints or
+    evenly spaced timestamps) so the minimum density is always met.
     Returns a sorted list of {"timestamp": float, "sfx": filename}.
     """
     sfx_files = [str(name) for name in (sfx_files or []) if name]
@@ -959,60 +1016,81 @@ def select_funny_sfx_cues(transcript_segments, clip_duration, sfx_files):
 
     min_timestamp = 1.5
     max_timestamp = clip_duration - 1.5
+    min_cues = max(1, int(clip_duration // 10))
+    max_cues = max(min_cues + 1, int(round(clip_duration / 7.0)))
+    min_gap = 3.5
+
     transcript_text = _normalize_sfx_transcript_segments(transcript_segments)
-    if not transcript_text:
-        print("No timestamped transcript segments available; skipping SFX cue selection.")
-        return []
+    transcript_midpoints = _extract_sfx_transcript_midpoints(transcript_segments)
 
+    def _bucket_of(timestamp):
+        return int(timestamp // 10.0)
+
+    raw_cues = []
     gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not gemini_key or not genai:
-        print("Gemini API key not found or google-genai unavailable; skipping SFX cue selection.")
-        return []
-
-    sfx_list_text = ", ".join(sfx_files)
-    prompt = (
-        "You are a viral gaming Shorts editor known for perfectly timed funny sound effects.\n\n"
-        f"Clip duration: {clip_duration:.2f} seconds\n"
-        f"Available local SFX filenames (use EXACT filenames only): {sfx_list_text}\n\n"
-        "Timestamped transcript segments:\n"
-        f"{transcript_text}\n\n"
-        "Pick 1 to 3 peak funny, chaotic, fail, or punchline moments in this clip and "
-        "assign one funny sound effect to each moment. Aim the timestamp at the start of "
-        "the punchline or peak reaction, never the setup.\n\n"
-        "STRICT TIMING RULES (every cue must obey ALL of these):\n"
-        f"- Return 1 to 3 cues total (never more than 3).\n"
-        f"- Every timestamp must be a float in seconds within [{min_timestamp:.2f}, "
-        f"{max_timestamp:.2f}]. NEVER place an SFX earlier than 1.5s from the start "
-        "and NEVER within 1.5s of the end of the clip.\n"
-        "- Every pair of SFX cues must be at least 5.0 seconds apart (minimum 5.0s gap).\n"
-        "- The 'sfx' value MUST be an exact filename copied from the available SFX list.\n\n"
-        "Return ONLY a valid JSON object in this exact shape:\n"
-        '{"sfx_cues": [{"timestamp": 12.34, "sfx": "example.wav"}]}\n'
-        "No markdown, no code fences, no commentary."
-    )
-
-    raw_data = None
-    try:
-        client = genai.Client(api_key=gemini_key, http_options={"api_version": "v1beta"})
-        response = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=prompt,
-            config=types.GenerateContentConfig(response_mime_type="application/json"),
+    if not transcript_text:
+        print(
+            "No timestamped transcript segments available; using deterministic "
+            "SFX backfill only."
         )
-        raw_data = json.loads(response.text.strip())
-    except Exception as e:
-        print(f"Gemini gemini-2.5-flash SFX cue selection failed: {type(e).__name__}: {e}")
-        return []
-
-    if isinstance(raw_data, dict):
-        raw_cues = raw_data.get("sfx_cues", raw_data.get("cues", []))
-    elif isinstance(raw_data, list):
-        raw_cues = raw_data
+    elif not gemini_key or not genai:
+        print(
+            "Gemini API key not found or google-genai unavailable; using "
+            "deterministic SFX backfill only."
+        )
     else:
-        raw_cues = []
-    if not isinstance(raw_cues, list):
-        print("Gemini SFX response did not contain a list of cues.")
-        return []
+        sfx_list_text = ", ".join(sfx_files)
+        window_descriptions = ", ".join(
+            f"{i * 10}-{min((i + 1) * 10, int(math.ceil(max_timestamp)))}s"
+            for i in range(min_cues)
+        )
+        prompt = (
+            "You are a viral gaming Shorts editor known for perfectly timed funny sound effects.\n\n"
+            f"Clip duration: {clip_duration:.2f} seconds\n"
+            f"Required number of cues: at least {min_cues} and at most {max_cues}\n"
+            f"Available local SFX filenames (use EXACT filenames only): {sfx_list_text}\n\n"
+            "Timestamped transcript segments:\n"
+            f"{transcript_text}\n\n"
+            "Place at least 1 funny sound effect inside EVERY 10-second window of the video "
+            f"({window_descriptions}; i.e. 0-10s, 10-20s, 20-30s, ...) at the funniest, most "
+            "chaotic, fail, or punchline moment in each window. Aim each timestamp at the "
+            "start of the punchline or peak reaction, never the setup.\n\n"
+            "STRICT TIMING RULES (every cue must obey ALL of these):\n"
+            f"- Return at least {min_cues} and at most {max_cues} cues total.\n"
+            "- Every 10-second window (0-10s, 10-20s, 20-30s, ...) MUST contain at least 1 cue.\n"
+            f"- Every timestamp must be a float in seconds within [{min_timestamp:.2f}, "
+            f"{max_timestamp:.2f}]. NEVER place an SFX earlier than 1.5s from the start "
+            "and NEVER within 1.5s of the end of the clip.\n"
+            f"- Every pair of SFX cues must be at least {min_gap:.1f} seconds apart "
+            f"(minimum {min_gap:.1f}s gap).\n"
+            "- The 'sfx' value MUST be an exact filename copied from the available SFX list.\n\n"
+            "Return ONLY a valid JSON object in this exact shape:\n"
+            '{"sfx_cues": [{"timestamp": 12.34, "sfx": "example.wav"}]}\n'
+            "No markdown, no code fences, no commentary."
+        )
+
+        raw_data = None
+        try:
+            client = genai.Client(api_key=gemini_key, http_options={"api_version": "v1beta"})
+            response = client.models.generate_content(
+                model="gemini-2.5-flash",
+                contents=prompt,
+                config=types.GenerateContentConfig(response_mime_type="application/json"),
+            )
+            raw_data = json.loads(response.text.strip())
+        except Exception as e:
+            print(f"Gemini gemini-2.5-flash SFX cue selection failed: {type(e).__name__}: {e}")
+            raw_data = None
+
+        if isinstance(raw_data, dict):
+            raw_cues = raw_data.get("sfx_cues", raw_data.get("cues", []))
+        elif isinstance(raw_data, list):
+            raw_cues = raw_data
+        else:
+            raw_cues = []
+        if not isinstance(raw_cues, list):
+            print("Gemini SFX response did not contain a list of cues.")
+            raw_cues = []
 
     sfx_set = set(sfx_files)
     valid_cues = []
@@ -1043,25 +1121,122 @@ def select_funny_sfx_cues(transcript_segments, clip_duration, sfx_files):
     valid_cues.sort(key=lambda cue: cue["timestamp"])
     spaced_cues = []
     for cue in valid_cues:
-        if spaced_cues and (cue["timestamp"] - spaced_cues[-1]["timestamp"]) < 5.0 - 1e-9:
+        if spaced_cues and (cue["timestamp"] - spaced_cues[-1]["timestamp"]) < min_gap - 1e-9:
             print(
                 f"Skipping SFX cue {cue['sfx']} at {cue['timestamp']:.3f}s: "
-                f"less than 5.0s after {spaced_cues[-1]['timestamp']:.3f}s"
+                f"less than {min_gap:.1f}s after {spaced_cues[-1]['timestamp']:.3f}s"
             )
             continue
         spaced_cues.append(cue)
-        if len(spaced_cues) >= 3:
+        if len(spaced_cues) >= max_cues:
             break
 
+    gemini_cue_count = len(spaced_cues)
+    chosen = list(spaced_cues)
+
+    def _far_enough(timestamp):
+        return all(
+            abs(timestamp - cue["timestamp"]) >= min_gap - 1e-9 for cue in chosen
+        )
+
+    def _pick_sfx_name(bucket_index, timestamp):
+        recent = {cue["sfx"] for cue in chosen[-2:]}
+        pool = [name for name in sfx_files if name not in recent] or list(sfx_files)
+        local_rng = random.Random(
+            f"{clip_duration:.2f}:{bucket_index}:{int(round(timestamp * 100))}:{len(chosen)}"
+        )
+        return local_rng.choice(pool)
+
+    backfilled_count = 0
+    for bucket_idx in range(min_cues):
+        if any(_bucket_of(cue["timestamp"]) == bucket_idx for cue in chosen):
+            continue
+        bucket_low = max(min_timestamp, bucket_idx * 10.0)
+        bucket_high = min(max_timestamp, (bucket_idx + 1) * 10.0 - 1e-6)
+        if bucket_high < bucket_low:
+            bucket_high = bucket_low
+
+        # Prefer transcript segment midpoints inside this bucket, then evenly
+        # spaced grid timestamps, then a fine scan if spacing conflicts.
+        candidate_positions = []
+        for midpoint, _weight in transcript_midpoints:
+            if bucket_low <= midpoint <= bucket_high:
+                candidate_positions.append(round(midpoint, 3))
+        center = round((bucket_low + bucket_high) / 2.0, 3)
+        candidate_positions.append(center)
+        span = bucket_high - bucket_low
+        if span <= 0:
+            candidate_positions.append(round(bucket_low, 3))
+        else:
+            candidate_positions.extend(
+                round(bucket_low + span * k / 8.0, 3) for k in range(9)
+            )
+
+        ordered_candidates = []
+        seen_candidates = set()
+        for cand in candidate_positions:
+            cand = max(min_timestamp, min(max_timestamp, round(cand, 3)))
+            if cand not in seen_candidates:
+                seen_candidates.add(cand)
+                ordered_candidates.append(cand)
+
+        chosen_ts = None
+        for cand in ordered_candidates:
+            if _far_enough(cand):
+                chosen_ts = cand
+                break
+        if chosen_ts is None:
+            scan = bucket_low
+            while scan <= bucket_high + 1e-9:
+                scan_ts = round(min(max_timestamp, scan), 3)
+                if _far_enough(scan_ts):
+                    chosen_ts = scan_ts
+                    break
+                scan += 0.1
+
+        if chosen_ts is None:
+            print(
+                f"SFX backfill could not place a cue in bucket {bucket_idx * 10}-"
+                f"{(bucket_idx + 1) * 10}s without breaking the {min_gap:.1f}s gap."
+            )
+            continue
+
+        chosen.append(
+            {
+                "timestamp": chosen_ts,
+                "sfx": _pick_sfx_name(bucket_idx, chosen_ts),
+            }
+        )
+        backfilled_count += 1
+
+    # Keep within max_cues, trimming redundant cues (extra buckets or multiple
+    # cues in the same bucket) without ever emptying a required 10s bucket.
+    while len(chosen) > max_cues:
+        bucket_counts = {}
+        for cue in chosen:
+            b = _bucket_of(cue["timestamp"])
+            bucket_counts[b] = bucket_counts.get(b, 0) + 1
+        removable = None
+        for cue in reversed(chosen):
+            b = _bucket_of(cue["timestamp"])
+            if b >= min_cues or bucket_counts.get(b, 0) > 1:
+                removable = cue
+                break
+        if removable is None:
+            break
+        chosen.remove(removable)
+
+    chosen.sort(key=lambda cue: cue["timestamp"])
     print(
-        "Selected SFX cues: "
+        f"Selected {len(chosen)} SFX cues ({gemini_cue_count} from Gemini, "
+        f"{backfilled_count} backfilled; required min {min_cues}, max {max_cues}): "
         + (
-            ", ".join(f"{c['sfx']}@{c['timestamp']:.2f}s" for c in spaced_cues)
-            if spaced_cues
+            ", ".join(f"{c['sfx']}@{c['timestamp']:.2f}s" for c in chosen)
+            if chosen
             else "none"
         )
     )
-    return spaced_cues
+    return chosen
 
 
 def apply_sfx_cues_to_video(video_path, sfx_cues, output_path):
@@ -2294,6 +2469,7 @@ def process_and_upload_candidate(clip, can_upload_yt, can_upload_yt2, can_upload
     ass_path = Path(f"{clip_id}.ass")
     out_mp4 = Path(f"{clip_id}_short.mp4")
     sfx_mp4 = Path(f"{clip_id}_sfx.mp4")
+    yt2_sfx_mp4 = Path(f"{clip_id}_yt2_sfx.mp4")
     ig_reel_path = Path(f"{clip_id}_ig_reel.mp4")
 
     attempted_upload = False
@@ -2367,12 +2543,38 @@ def process_and_upload_candidate(clip, can_upload_yt, can_upload_yt2, can_upload
         else:
             print("YouTube daily limit reached for today. Skipping YouTube upload.")
 
-        # 9. Upload the exact same rendered Short to YouTube Channel #2 (Morning/Night IST runs only)
+        # 9. Upload the exact same rendered Short to YouTube Channel #2 (Morning/Noon/Night IST runs)
         if can_upload_yt2:
+            yt2_upload_path = yt_upload_path
+            if yt2_upload_path == out_mp4:
+                # Shared SFX mix was unavailable; try a dedicated SFX mix for
+                # Channel #2 right before upload, falling back to clean render.
+                sfx2_files = get_available_sfx()
+                if sfx2_files and remapped_words:
+                    try:
+                        sfx2_segments = build_sfx_transcript_segments(remapped_words)
+                        sfx2_cues = select_funny_sfx_cues(sfx2_segments, total_dur, sfx2_files)
+                        if sfx2_cues and apply_sfx_cues_to_video(out_mp4, sfx2_cues, yt2_sfx_mp4):
+                            yt2_upload_path = yt2_sfx_mp4
+                        else:
+                            print(f"Clip {clip_id} has no Channel #2 SFX cues; using clean render.")
+                    except Exception as sfx2_err:
+                        print(
+                            f"Clip {clip_id} Channel #2 SFX mixing failed ({sfx2_err}); "
+                            "using clean render."
+                        )
+                        yt2_upload_path = out_mp4
+                        try:
+                            if yt2_sfx_mp4.exists():
+                                yt2_sfx_mp4.unlink()
+                        except Exception:
+                            pass
+                else:
+                    print(f"Clip {clip_id} has no SFX files/cues for Channel #2; using clean render.")
             try:
                 print("Uploading to YouTube Shorts (Channel #2)...")
                 upload_youtube(
-                    yt_upload_path,
+                    yt2_upload_path,
                     yt_title,
                     refresh_token=os.getenv("YT_REFRESH_TOKEN_2"),
                     channel_label="Channel #2",
@@ -2424,7 +2626,7 @@ def process_and_upload_candidate(clip, can_upload_yt, can_upload_yt2, can_upload
         return False, attempted_upload
 
     finally:
-        for p in (raw_mp4, ass_path, out_mp4, sfx_mp4, ig_reel_path):
+        for p in (raw_mp4, ass_path, out_mp4, sfx_mp4, yt2_sfx_mp4, ig_reel_path):
             if p.exists():
                 p.unlink()
 
@@ -3610,7 +3812,10 @@ def main():
     yt2_morning_covered = is_morning and today_ist in schedule.get("yt2_morning_scheduled_dates", [])
 
     can_upload_yt = yt_count < MAX_YT_PER_DAY
-    can_upload_yt2 = has_yt2 and yt2_count < MAX_YT2_PER_DAY and is_night
+    # Channel #2 GTA 6 uploads are eligible in the Noon/Afternoon and Night IST
+    # windows (Morning IST is handled by the Minecraft batch path) so that
+    # Morning + Noon + Night runs can each publish 1 Short to yt2 (3/day).
+    can_upload_yt2 = has_yt2 and yt2_count < MAX_YT2_PER_DAY and not is_morning
     can_upload_ig = ig_count < MAX_IG_PER_DAY
     run_yt3 = False
     run_yt2_mc = False

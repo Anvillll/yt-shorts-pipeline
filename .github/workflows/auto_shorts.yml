@@ -1,6 +1,14 @@
 name: Auto GTA VI Shorts Pipeline
 
 on:
+  schedule:
+    # 3 daily runs covering all Channel #2 (yt2) windows in IST:
+    # 09:00 IST = 03:30 UTC (Morning: Minecraft)
+    # 14:00 IST = 08:30 UTC (Noon/Afternoon: GTA 6)
+    # 21:00 IST = 15:30 UTC (Night: GTA 6)
+    - cron: "30 3 * * *"
+    - cron: "30 8 * * *"
+    - cron: "30 15 * * *"
   workflow_dispatch:
     inputs:
       target:
