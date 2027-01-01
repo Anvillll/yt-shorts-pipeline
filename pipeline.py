@@ -40,10 +40,10 @@ except ImportError:
 PROCESSED_FILE = Path("processed.txt")
 PROCESSED = set(PROCESSED_FILE.read_text().splitlines()) if PROCESSED_FILE.exists() else set()
 
-MAX_YT_PER_DAY = 1  # 1 YouTube Short per UTC day
+MAX_YT_PER_DAY = 0  # Channel #1 (yt1) permanently disabled
 MAX_YT2_PER_DAY = 3  # 3 YouTube Shorts for Channel #2 per UTC day (Morning, Noon, Night IST runs)
 MAX_YT3_PER_DAY = 2  # Channel #3 Minecraft Shorts per UTC day (19:00 IST / 13:30 UTC evening peak slot)
-MAX_IG_PER_DAY = 3  # Up to 3 Instagram Reels per UTC day (Morning, Noon, Night)
+MAX_IG_PER_DAY = 0  # Instagram automation permanently disabled (Reels, Noon Top-3, Drive carousels)
 MAX_UPLOAD_ATTEMPTS_PER_RUN = 3  # Max candidate clips to render/attempt per single CI run
 FALLBACK_HOURS = [24, 48, 72, 168, 720]  # Progressive fallback windows
 UPLOAD_TARGET = os.getenv("UPLOAD_TARGET", "all").strip().lower()
@@ -2319,7 +2319,11 @@ def upload_youtube(
     publish_at=None,
     description=None,
 ):
-    refresh_token = refresh_token or os.getenv("YT_REFRESH_TOKEN")
+    # Channel #1 uploads are permanently disabled; YT_REFRESH_TOKEN is ignored.
+    if not refresh_token:
+        raise RuntimeError(
+            "Channel #1 uploads are disabled; an explicit Channel #2/#3 refresh token is required."
+        )
     creds = Credentials(
         token=None,
         refresh_token=refresh_token,
@@ -2363,6 +2367,9 @@ def upload_instagram_reel(video_path, ig_caption, clip_id):
     5. Publishes Reel
     6. Finally block cleans up GitHub release and git tag.
     """
+    print("Instagram automation is disabled.")
+    return False
+
     github_token = os.environ.get("GITHUB_TOKEN", "").strip()
     ig_user_id = os.environ.get("IG_USER_ID", "").strip()
     ig_access_token = os.environ.get("IG_ACCESS_TOKEN", "").strip()
@@ -2810,6 +2817,9 @@ def run_minecraft_batch(schedule, clip_count=4, upload_yt3=True, upload_yt2=Fals
 
 
 def process_and_upload_candidate(clip, can_upload_yt, can_upload_yt2, can_upload_ig):
+    # Channel #1 (yt1) and Instagram are permanently disabled.
+    can_upload_yt = False
+    can_upload_ig = False
     clip_id = clip["id"]
     title = clip.get("title", "")
     broadcaster = clip.get("broadcaster_name", "")
@@ -2881,17 +2891,7 @@ def process_and_upload_candidate(clip, can_upload_yt, can_upload_yt2, can_upload
         attempted_upload = True
         any_upload_succeeded = False
 
-        # 8. Upload to YouTube Channel #1 (if within daily limit)
-        if can_upload_yt:
-            try:
-                print("Uploading to YouTube Shorts (Primary channel)...")
-                upload_youtube(yt_upload_path, yt_title, channel_label="Primary")
-                increment_daily_count("yt")
-                any_upload_succeeded = True
-            except Exception as e:
-                print(f"YouTube upload failed: {e}")
-        else:
-            print("YouTube daily limit reached for today. Skipping YouTube upload.")
+        # 8. YouTube Channel #1 (yt1) upload permanently disabled.
 
         # 9. Upload the exact same rendered Short to YouTube Channel #2 (Morning/Noon/Night IST runs)
         if can_upload_yt2:
@@ -2936,36 +2936,7 @@ def process_and_upload_candidate(clip, can_upload_yt, can_upload_yt2, can_upload
         else:
             print("YouTube Channel #2 not eligible (token missing, daily cap reached, or outside IST window). Skipping.")
 
-        # 10. Build a narrated blurred intro and upload to Instagram Reels
-        has_ig_creds = bool(
-            os.environ.get("IG_USER_ID", "").strip()
-            and os.environ.get("IG_ACCESS_TOKEN", "").strip()
-        )
-        if can_upload_ig and has_ig_creds:
-            try:
-                print("Generating narrated blurred intro for Instagram Reels...")
-                narration = generate_ig_intro_narration(transcript, title, broadcaster)
-                ig_video_path = out_mp4
-                try:
-                    render_instagram_reel_with_intro(
-                        raw_mp4, hook_title, narration, out_mp4, ig_reel_path
-                    )
-                    ig_video_path = ig_reel_path
-                except Exception as intro_err:
-                    print(
-                        f"Instagram narrated intro failed ({intro_err}); "
-                        "falling back to the plain vertical Reel."
-                    )
-                print("Uploading to Instagram Reels...")
-                if upload_instagram_reel(ig_video_path, ig_caption, clip_id):
-                    increment_daily_count("ig")
-                    any_upload_succeeded = True
-            except Exception as e:
-                print(f"Instagram upload failed: {e}")
-        elif not has_ig_creds:
-            print("Instagram credentials not set. Skipping Instagram upload.")
-        else:
-            print("Instagram daily limit reached for today. Skipping Instagram upload.")
+        # 10. Instagram Reels rendering/upload permanently disabled.
 
         mark_processed(clip_id)
         return any_upload_succeeded, attempted_upload
@@ -3564,6 +3535,9 @@ def render_top3_countdown(streamer_name, play_items, intro_line, out_path):
 
 def run_noon_top3_pipeline():
     """Discover, render, and publish the Noon Top-3 streamer countdown Reel."""
+    print("Instagram automation is disabled.")
+    return False
+
     if not os.environ.get("IG_USER_ID", "").strip() or not os.environ.get(
         "IG_ACCESS_TOKEN", ""
     ).strip():
@@ -4085,6 +4059,9 @@ def process_gdrive_ig_carousel():
     Publish the oldest queued IG_CAROUSEL_ folder from Google Drive.
     Returns True when a carousel was successfully published.
     """
+    print("Instagram automation is disabled.")
+    return False
+
     ig_user_id = os.environ.get("IG_USER_ID", "").strip()
     ig_access_token = os.environ.get("IG_ACCESS_TOKEN", "").strip()
     if not ig_user_id or not ig_access_token:
@@ -4150,10 +4127,6 @@ def main():
 
     has_yt2 = bool(os.getenv("YT_REFRESH_TOKEN_2", "").strip())
     has_yt3 = bool(os.getenv("YT_REFRESH_TOKEN_3", "").strip())
-    has_ig = bool(
-        os.getenv("IG_USER_ID", "").strip()
-        and os.getenv("IG_ACCESS_TOKEN", "").strip()
-    )
 
     print(f"Today's current upload count: YouTube={yt_count}/{MAX_YT_PER_DAY}, YouTube#2={yt2_count}/{MAX_YT2_PER_DAY}, Instagram={ig_count}/{MAX_IG_PER_DAY}")
     print(f"Current IST time: {now_ist.strftime('%Y-%m-%d %H:%M')} | UPLOAD_TARGET={UPLOAD_TARGET}")
@@ -4161,34 +4134,22 @@ def main():
     yt3_resting = UPLOAD_TARGET == "all" and yt3_queue_is_resting(schedule)
     yt2_morning_covered = is_morning and today_ist in schedule.get("yt2_morning_scheduled_dates", [])
 
-    can_upload_yt = yt_count < MAX_YT_PER_DAY
+    # Channel #1 (yt1) and all Instagram automation are permanently disabled,
+    # regardless of leftover secrets or daily counts.
+    can_upload_yt = False
     # Channel #2 GTA 6 uploads are eligible in the Noon/Afternoon and Night IST
     # windows (Morning IST is handled by the Minecraft batch path) so that
     # Morning + Noon + Night runs can each publish 1 Short to yt2 (3/day).
     can_upload_yt2 = has_yt2 and yt2_count < MAX_YT2_PER_DAY and not is_morning
-    can_upload_ig = ig_count < MAX_IG_PER_DAY
+    can_upload_ig = False
     run_yt3 = False
     run_yt2_mc = False
 
     if UPLOAD_TARGET == "ig_carousel_only":
-        if not has_ig:
-            print("UPLOAD_TARGET=ig_carousel_only: Instagram credentials are not set. Nothing to do.")
-            return
-        if ig_count >= MAX_IG_PER_DAY:
-            print("UPLOAD_TARGET=ig_carousel_only: Instagram daily limit reached. Nothing to do.")
-            return
-        print("UPLOAD_TARGET=ig_carousel_only: publishing the oldest queued Google Drive carousel.")
-        process_gdrive_ig_carousel()
+        print("Instagram automation is disabled.")
         return
     elif UPLOAD_TARGET == "ig_noon_only":
-        if not has_ig:
-            print("UPLOAD_TARGET=ig_noon_only: Instagram credentials are not set. Nothing to do.")
-            return
-        if ig_count >= MAX_IG_PER_DAY:
-            print("UPLOAD_TARGET=ig_noon_only: Instagram daily limit reached. Nothing to do.")
-            return
-        print("UPLOAD_TARGET=ig_noon_only: rendering the Noon Top-3 streamer countdown Reel.")
-        run_noon_top3_pipeline()
+        print("Instagram automation is disabled.")
         return
     elif UPLOAD_TARGET == "yt3_only":
         can_upload_yt = False
@@ -4230,33 +4191,10 @@ def main():
         elif not has_yt3:
             print("YT_REFRESH_TOKEN_3 is not set. Channel #3 Minecraft scheduling disabled.")
 
-    # Normal runs: prioritize queued Google Drive carousels before regular IG work.
+    # Instagram automation (Google Drive carousels, Noon Top-3 countdown, and
+    # regular Instagram Reels) is permanently disabled.
     carousel_published = False
-    if UPLOAD_TARGET == "all" and can_upload_ig and has_ig:
-        print("\n=== Google Drive Instagram Carousel Queue ===")
-        try:
-            carousel_published = process_gdrive_ig_carousel()
-        except Exception as e:
-            print(f"Google Drive carousel publisher failed: {e}")
-        if carousel_published:
-            can_upload_ig = False
-            _, _, ig_count = get_daily_counts()
-
-    # Noon IST: publish the Top-3 streamer countdown Reel instead of a regular IG Reel.
     noon_top3_done = False
-    if UPLOAD_TARGET == "all" and is_noon and can_upload_ig and has_ig:
-        print("\n=== Noon Top-3 Streamer Countdown Reel ===")
-        try:
-            noon_top3_done = run_noon_top3_pipeline()
-        except Exception as e:
-            print(f"Noon Top-3 pipeline failed: {e}")
-        if noon_top3_done:
-            can_upload_ig = False
-        else:
-            print(
-                "Noon Top-3 Reel was not published; regular Instagram upload "
-                "remains available this run."
-            )
 
     gta_needed = can_upload_yt or can_upload_yt2 or can_upload_ig
 
